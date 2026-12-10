@@ -1,4 +1,4 @@
-// chromefp is a small HTTPS client for comparing TLS 1.3 and HTTP/2
+// detroit is a small HTTPS client for comparing TLS 1.3 and HTTP/2
 // behavior with captured Chrome traffic.
 //
 // No anti-bot or TLS-impersonation libraries are used. The TLS 1.3
@@ -8,9 +8,9 @@
 //
 // Usage:
 //
-//	chromefp https://tls.peet.ws/api/all
-//	chromefp -i -v https://example.com/
-//	chromefp -i https://example.com/first https://example.com/second
+//	detroit https://tls.peet.ws/api/all
+//	detroit -i -v https://example.com/
+//	detroit -i https://example.com/first https://example.com/second
 package main
 
 import (
@@ -27,7 +27,7 @@ import (
 
 var stderr io.Writer = os.Stderr
 
-var debugH2 = os.Getenv("CHROMEFP_DEBUG") != ""
+var debugH2 = os.Getenv("DETROIT_DEBUG") != ""
 
 func fetch(rawURL string, verbose bool) (*response, error) {
 	return fetchWithRoots(rawURL, verbose, nil)

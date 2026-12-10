@@ -1,4 +1,4 @@
-# chromefp
+# detroit
 
 A small HTTPS client whose transport impersonates **Windows Chrome 158**
 closely enough to match the browser's fingerprints on
@@ -13,9 +13,9 @@ ChaCha20-Poly1305 (vetted crypto, not a fingerprinting library).
 
 ## Usage
 
-    go build -o chromefp .
-    ./chromefp https://tls.peet.ws/api/all        # prints the response body
-    ./chromefp -i -v https://example.com/         # headers + handshake details
+    go build -o detroit .
+    ./detroit https://tls.peet.ws/api/all        # prints the response body
+    ./detroit -i -v https://example.com/         # headers + handshake details
 
 ## What it replicates
 
@@ -84,8 +84,8 @@ HTTP/2 layer:
 
 ## Debug knobs
 
-    CHROMEFP_DEBUG=1   print TLS records, H2 frames, handshake details
-    CHROMEFP_NOECH=1   drop the ECH grease extension
-    CHROMEFP_NOCCS=1   drop the middlebox-compat CCS
-    CHROMEFP_LATECCS=1 send the CCS before the client Finished instead
-    CHROMEFP_PARTIAL=n truncate the first H2 flight after n frames
+    DETROIT_DEBUG=1   print TLS records, H2 frames, handshake details
+    DETROIT_NOECH=1   drop the ECH grease extension
+    DETROIT_NOCCS=1   drop the middlebox-compat CCS
+    DETROIT_LATECCS=1 send the CCS before the client Finished instead
+    DETROIT_PARTIAL=n truncate the first H2 flight after n frames

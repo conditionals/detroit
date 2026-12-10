@@ -479,12 +479,12 @@ func (r *response) header(name string) string {
 	return ""
 }
 
-var delayFlight = os.Getenv("CHROMEFP_DELAY") != ""
+var delayFlight = os.Getenv("DETROIT_DELAY") != ""
 
-var noFlight = os.Getenv("CHROMEFP_NOFLIGHT") != ""
+var noFlight = os.Getenv("DETROIT_NOFLIGHT") != ""
 
 var partialFlight = func() int {
-	v := os.Getenv("CHROMEFP_PARTIAL")
+	v := os.Getenv("DETROIT_PARTIAL")
 	if v == "" {
 		return 0
 	}

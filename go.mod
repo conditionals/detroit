@@ -1,4 +1,4 @@
-module chromefp
+module detroit
 
 go 1.26.0
 

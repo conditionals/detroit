@@ -369,4 +369,4 @@ func shuffle(v []rawExt) {
 	}
 }
 
-var noECH = os.Getenv("CHROMEFP_NOECH") != ""
+var noECH = os.Getenv("DETROIT_NOECH") != ""

@@ -799,6 +799,6 @@ func alertError(body []byte) error {
 	return fmt.Errorf("TLS alert: %x", body)
 }
 
-var noCCS = os.Getenv("CHROMEFP_NOCCS") != ""
+var noCCS = os.Getenv("DETROIT_NOCCS") != ""
 
-var lateCCS = os.Getenv("CHROMEFP_LATECCS") != ""
+var lateCCS = os.Getenv("DETROIT_LATECCS") != ""
