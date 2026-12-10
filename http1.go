@@ -6,8 +6,10 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +17,26 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 )
+
+const (
+	maxReceivedBody = 8 << 20
+	maxDecodedBody  = 32 << 20
+)
+
+var errBodyTooLarge = errors.New("response body exceeds size limit")
+
+// Probe one byte past the budget so an exact fit succeeds and a truncated
+// response can never be mistaken for a successful read.
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("%w (%d bytes)", errBodyTooLarge, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
+}
 
 // appReader presents TLS application records as a continuous byte stream.
 type appReader struct {
@@ -50,10 +72,14 @@ func http1Get(tc *tlsConn, u *url.URL, authority string) (*response, error) {
 	if err := tc.writeAppData(wire.Bytes()); err != nil {
 		return nil, err
 	}
-	reader := bufio.NewReader(&appReader{tc: tc})
+	source := &io.LimitedReader{R: &appReader{tc: tc}, N: maxHeaderListSize}
+	reader := bufio.NewReader(source)
 	for {
 		msg, err := http.ReadResponse(reader, req)
 		if err != nil {
+			if source.N == 0 {
+				return nil, errors.New("HTTP/1 response headers exceed size limit")
+			}
 			return nil, err
 		}
 		if msg.StatusCode == http.StatusSwitchingProtocols {
@@ -64,18 +90,29 @@ func http1Get(tc *tlsConn, u *url.URL, authority string) (*response, error) {
 			msg.Body.Close()
 			continue
 		}
-		defer msg.Body.Close()
+		source.N = math.MaxInt64 // Only the body remains; it has a separate budget.
+		if msg.ContentLength > maxReceivedBody {
+			tc.close() // Body.Close otherwise drains unread data from the peer.
+			msg.Body.Close()
+			return nil, fmt.Errorf("%w (%d bytes)", errBodyTooLarge, maxReceivedBody)
+		}
 		resp := &response{proto: msg.Proto, status: msg.StatusCode}
 		for name, values := range msg.Header {
 			for _, v := range values {
 				resp.headers = append(resp.headers, headerField{strings.ToLower(name), v})
 			}
 		}
-		resp.body, err = io.ReadAll(msg.Body)
+		resp.body, err = readBoundedBody(msg.Body, maxReceivedBody)
 		if err != nil {
+			tc.close()
+			msg.Body.Close()
 			return nil, err
 		}
-		return resp, resp.decodeBody()
+		msg.Body.Close()
+		if err := resp.decodeBody(); err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
 }
 
@@ -98,7 +135,7 @@ func (r *response) decodeBody() error {
 		if reader == nil {
 			return nil
 		} // preserve the original body for unknown encodings
-		body, err = io.ReadAll(reader)
+		body, err = readBoundedBody(reader, maxDecodedBody)
 		reader.Close()
 		if err != nil {
 			return err
@@ -125,7 +162,8 @@ func contentReader(encoding string, body []byte) (io.ReadCloser, error) {
 	case "br":
 		return io.NopCloser(brotli.NewReader(in)), nil
 	case "zstd":
-		reader, err := zstd.NewReader(in, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(8<<20))
+		// Bound the history for both ordinary and single-segment frames.
+		reader, err := zstd.NewReader(in, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecodedBody))
 		if err != nil {
 			return nil, err
 		}

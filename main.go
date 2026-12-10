@@ -45,6 +45,7 @@ type fetchClient struct {
 	verbose bool
 	roots   *x509.CertPool
 	h2      *h2Session
+	tickets ticketCache
 }
 
 func (c *fetchClient) close() {
@@ -89,7 +90,7 @@ func (c *fetchClient) get(rawURL string) (*response, error) {
 			return nil, err
 		}
 		tcp.SetDeadline(time.Now().Add(30 * time.Second))
-		tc, err := handshake(tcp, host, c.verbose, c.roots)
+		tc, err := c.handshake(tcp, host, authority)
 		if err != nil {
 			tcp.Close()
 			return nil, err

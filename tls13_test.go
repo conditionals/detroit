@@ -60,7 +60,8 @@ func TestTLSCompatibilityRecord(t *testing.T) {
 			recording := &flightRecorder{Conn: conn}
 			roots := x509.NewCertPool()
 			roots.AddCert(server.Certificate())
-			if _, err := handshake(recording, "127.0.0.1", false, roots); err != nil {
+			client := fetchClient{roots: roots}
+			if _, err := client.handshake(recording, "127.0.0.1", server.Listener.Addr().String()); err != nil {
 				t.Fatal(err)
 			}
 

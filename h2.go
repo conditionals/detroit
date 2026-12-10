@@ -347,6 +347,9 @@ func (s *h2Session) get(path string) (*response, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(body) > maxReceivedBody-len(resp.body) {
+				return nil, fmt.Errorf("%w (%d bytes)", errBodyTooLarge, maxReceivedBody)
+			}
 			resp.body = append(resp.body, body...)
 			done = flags&flagEndStream != 0
 			if done {
@@ -386,7 +389,10 @@ func (s *h2Session) get(path string) (*response, error) {
 	}
 
 	s.pending = rbuf
-	return resp, resp.decodeBody()
+	if err := resp.decodeBody(); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (s *h2Session) encodeRequestHeaders(fields []headerField) []byte {

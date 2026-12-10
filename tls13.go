@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/cryptobyte"
@@ -125,6 +126,9 @@ func (rc *recordConn) readRecord(allowCCS bool) (byte, []byte, error) {
 			return 0, nil, err
 		}
 		n := int(hdr[3])<<8 | int(hdr[4])
+		if n > 16384+256 || (hdr[0] != 23 && n > 16384) {
+			return 0, nil, errors.New("oversized TLS record")
+		}
 		var body []byte
 		if body, err = rc.readExact(n); err != nil {
 			return 0, nil, err
@@ -158,6 +162,9 @@ func (rc *recordConn) readRecord(allowCCS bool) (byte, []byte, error) {
 			}
 			if len(pt) == 0 {
 				return 0, nil, errors.New("empty record")
+			}
+			if len(pt) > 16384+1 {
+				return 0, nil, errors.New("oversized TLS inner plaintext")
 			}
 			// RFC 8446 5.4: TLSInnerPlaintext = content || ContentType
 			// || zero padding, so the content type is the last non-zero
@@ -209,6 +216,18 @@ func (rc *recordConn) writeRecord(ctype byte, ver uint16, payload []byte) error 
 	hdr := []byte{ctype, byte(ver >> 8), byte(ver), byte(len(payload) >> 8), byte(len(payload))}
 	_, err := rc.conn.Write(append(hdr, payload...))
 	return err
+}
+
+// A ticket or retry cookie can make the ClientHello span several records.
+func (rc *recordConn) writeClientHello(ch []byte, version uint16) error {
+	for len(ch) > 0 {
+		n := min(16384, len(ch))
+		if err := rc.writeRecord(22, version, ch[:n]); err != nil {
+			return err
+		}
+		ch = ch[n:]
+	}
+	return nil
 }
 
 // writeAppData sends application data (or preface/frames) as records of at
@@ -288,6 +307,7 @@ type serverHello struct {
 	hrr         bool   // HelloRetryRequest
 	cookie      []byte
 	tlsVersion  uint16
+	resumed     bool
 }
 
 func parseServerHello(body []byte) (*serverHello, error) {
@@ -350,6 +370,11 @@ func parseServerHello(body []byte) (*serverHello, error) {
 					sh.cookie = data[2 : 2+cl]
 				}
 			}
+		case 41: // pre_shared_key: we offer at most one identity.
+			if sh.hrr || sh.resumed || len(data) != 2 || binary.BigEndian.Uint16(data) != 0 {
+				return nil, errors.New("invalid TLS resumption identity")
+			}
+			sh.resumed = true
 		case 16:
 			return nil, errors.New("unexpected ALPN in TLS 1.3 ServerHello")
 		case 43: // supported_versions (server's choice)
@@ -369,23 +394,37 @@ type tlsConn struct {
 	info    suiteInfo
 	verbose bool
 
-	cHS, sHS, cApp, sApp []byte
-	alpn                 string
-	peerSettings         h2PeerSettings
+	cHS, sHS, cApp, sApp       []byte
+	alpn                       string
+	peerSettings               h2PeerSettings
+	tickets                    *ticketCache
+	origin                     string
+	resumptionMaster, certBody []byte
+	authUntil                  time.Time
 }
 
-func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*tlsConn, error) {
+func (c *fetchClient) handshake(tcp net.Conn, host, origin string) (*tlsConn, error) {
 	ks, err := newKeyShares()
 	if err != nil {
 		return nil, err
 	}
 	r := newCHRandoms()
-	tc := &tlsConn{rc: newRecordConn(tcp), host: host, verbose: verbose}
+	tc := &tlsConn{rc: newRecordConn(tcp), host: host, verbose: c.verbose, tickets: &c.tickets, origin: origin}
+	ticket := c.tickets.take(origin, time.Now())
+	if ticket != nil {
+		// Recheck the original chain against today's trust roots, time and hostname.
+		if _, err := verifyCertificate(ticket.certBody, host, c.roots); err != nil {
+			ticket = nil
+		}
+	}
 
-	ch := buildClientHello(r, ks, host, 0, nil)
 	tr := &transcript{}
+	ch, err := buildClientHello(r, ks, host, 0, nil, ticket, tr)
+	if err != nil {
+		return nil, err
+	}
 	tr.add(ch)
-	if err := tc.rc.writeRecord(22, 0x0301, ch); err != nil {
+	if err := tc.rc.writeClientHello(ch, 0x0301); err != nil {
 		return nil, err
 	}
 
@@ -453,7 +492,13 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 			// hash; the HRR ServerHello carries the cipher suite.
 			tr.resetToHRRSynthetic(ch, hashFor(sh.cipher))
 			tr.add(msgs[0].raw)
-			ch = buildClientHello(r, ks, host, sh.group, sh.cookie)
+			if ticket != nil && (ticket.info.newHash().Size() != suites[sh.cipher].newHash().Size() || !time.Now().Before(ticket.expires)) {
+				ticket = nil
+			}
+			ch, err = buildClientHello(r, ks, host, sh.group, sh.cookie, ticket, tr)
+			if err != nil {
+				return nil, err
+			}
 			tr.add(ch)
 			// Without 0-RTT the compatibility record precedes the second
 			// client flight (RFC 8446 Appendix D.4).
@@ -462,7 +507,7 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 					return nil, err
 				}
 			}
-			if err := tc.rc.writeRecord(22, 0x0303, ch); err != nil {
+			if err := tc.rc.writeClientHello(ch, 0x0303); err != nil {
 				return nil, err
 			}
 			continue
@@ -489,7 +534,15 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 	// --- handshake traffic secrets ---
 	zero := make([]byte, info.newHash().Size())
 	emptyHash := info.newHash().Sum(nil) // hash of the empty transcript
-	early := hkdfExtract(info.newHash, zero, zero)
+	psk := zero
+	if sh.resumed {
+		if ticket == nil || ticket.info.newHash().Size() != len(zero) {
+			return nil, errors.New("server selected an unoffered or incompatible TLS session")
+		}
+		psk = ticket.psk
+		tc.certBody, tc.authUntil = ticket.certBody, ticket.authUntil
+	}
+	early := hkdfExtract(info.newHash, zero, psk)
 	derived := expandLabel(info.newHash, early, "derived", emptyHash, len(early))
 	hsSecret := hkdfExtract(info.newHash, derived, secret)
 	th := tr.hash(info.newHash)
@@ -538,14 +591,22 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 					return nil, err
 				}
 				expected = 11
+				if sh.resumed {
+					expected = 20
+				}
 			case 11, 25:
 				body, err := certificateBody(m.typ, m.body)
 				if err != nil {
 					return nil, err
 				}
-				leaf, err = verifyCertificate(body, host, roots)
+				leaf, err = verifyCertificate(body, host, c.roots)
 				if err != nil {
 					return nil, err
+				}
+				tc.certBody = bytes.Clone(body)
+				tc.authUntil = time.Now().Add(maxTicketLifetime)
+				if leaf.NotAfter.Before(tc.authUntil) {
+					tc.authUntil = leaf.NotAfter
 				}
 				expected = 15
 			case 15:
@@ -587,6 +648,8 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 		return nil, err
 	}
 
+	tc.resumptionMaster = expandLabel(info.newHash, master, "res master", tr.hash(info.newHash), len(early))
+
 	// switch to application keys
 	if tc.rc.wCipher, err = newCipherState(info, tc.cApp); err != nil {
 		return nil, err
@@ -595,43 +658,11 @@ func handshake(tcp net.Conn, host string, verbose bool, roots *x509.CertPool) (*
 		return nil, err
 	}
 
-	if verbose {
+	if c.verbose {
 		fmt.Fprintf(stderr, "tls: negotiated TLS 1.3, cipher %04x, group %04x, alpn %q\n",
 			sh.cipher, sh.group, tc.alpn)
 	}
 	return tc, nil
-}
-
-// readAppData returns one decrypted application-data payload, skipping
-// post-handshake handshake messages (NewSessionTicket) and treating
-// close_notify as EOF.
-func (tc *tlsConn) readAppData() ([]byte, error) {
-	for {
-		ct, data, err := tc.rc.readRecord(false)
-		if err == io.EOF {
-			// Close-delimited HTTP/1 bodies need an authenticated close_notify.
-			return nil, io.ErrUnexpectedEOF
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch ct {
-		case 23:
-			return data, nil
-		case 22: // NewSessionTicket / KeyUpdate: ignore
-			if tc.verbose {
-				msgs := parseHandshakeMessages(data)
-				for _, m := range msgs {
-					fmt.Fprintf(stderr, "tls: skipping post-handshake message type %d\n", m.typ)
-				}
-			}
-		case 21:
-			if len(data) == 2 && data[1] == 0 { // close_notify
-				return nil, io.EOF
-			}
-			return nil, alertError(data)
-		}
-	}
 }
 
 func (tc *tlsConn) writeAppData(b []byte) error { return tc.rc.writeAppData(b) }
@@ -748,9 +779,10 @@ func clientFinishedFlight(info suiteInfo, secret []byte, tr *transcript, alps bo
 	mac := hmac.New(info.newHash, key)
 	mac.Write(tr.hash(info.newHash))
 	fin := mac.Sum(nil)
-	flight = append(flight, 20)
-	flight = append(flight, u24(len(fin))...)
-	return append(flight, fin...)
+	finished := append([]byte{20}, u24(len(fin))...)
+	finished = append(finished, fin...)
+	tr.add(finished)
+	return append(flight, finished...)
 }
 
 // A nil settings payload means ALPS was absent. An empty payload is a valid offer.

@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -293,7 +294,7 @@ func extCookie(cookie []byte) rawExt {
 // buildClientHello assembles the full ClientHello handshake message
 // (4-byte handshake header included). hrrGroup/cookie are set when
 // rebuilding after a HelloRetryRequest.
-func buildClientHello(r *chRandoms, ks *keyShares, host string, hrrGroup uint16, cookie []byte) []byte {
+func buildClientHello(r *chRandoms, ks *keyShares, host string, hrrGroup uint16, cookie []byte, ticket *sessionTicket, tr *transcript) ([]byte, error) {
 	middle := []rawExt{
 		extECPointFormats(),
 		extRenegotiationInfo(),
@@ -333,11 +334,17 @@ func buildClientHello(r *chRandoms, ks *keyShares, host string, hrrGroup uint16,
 	exts = append(exts, middle...)
 	exts = append(exts, rawExt{r.greaseExt2, []byte{0}}) // trailing GREASE
 
+	if ticket != nil {
+		exts = append(exts, ticket.offer())
+	}
 	var extBlock []byte
 	for _, e := range exts {
 		extBlock = append(extBlock, extBytes(e.typ, e.data)...)
 	}
 
+	if len(extBlock) > 65535 {
+		return nil, errors.New("ClientHello extensions exceed TLS limit")
+	}
 	var body []byte
 	body = append(body, 0x03, 0x03) // legacy_version
 	body = append(body, r.random[:]...)
@@ -356,7 +363,11 @@ func buildClientHello(r *chRandoms, ks *keyShares, host string, hrrGroup uint16,
 
 	// handshake header
 	msg := append([]byte{1}, u24(len(body))...)
-	return append(msg, body...)
+	msg = append(msg, body...)
+	if ticket != nil {
+		ticket.bind(msg, tr)
+	}
+	return msg, nil
 }
 
 func shuffle(v []rawExt) {
